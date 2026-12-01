@@ -25,6 +25,13 @@ const POSITION_KEY contextKey = "position"
 // fade-out in one place. Falls back to GetColdstart when absent.
 const COLD_START_IDS_KEY contextKey = "coldstart_ids"
 
+// COLD_START_KEEP_POSITIONS_KEY, set to true together with COLD_START_KEY, keeps
+// positioned feeds in coldstart mode: coldstart feeds are mixed into the first
+// slots of the unpositioned feeds, then every positioned feed takes its absolute
+// slot as it does outside coldstart. Without it coldstart replaces positioned
+// feeds entirely. A coldstart id that is also positioned is placed by position.
+const COLD_START_KEEP_POSITIONS_KEY contextKey = "coldstart_keep_positions"
+
 // Coldstart audiences map a user condition to the coldstart table that serves it.
 // Each audience is backed by its own feed_coldstart* table (see store.GetColdstartByAudience).
 const (
