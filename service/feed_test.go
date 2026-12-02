@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -1696,4 +1697,41 @@ func ids(feeds model.Feeds[MockPost]) []string {
 		out[i] = f.ID
 	}
 	return out
+}
+
+func TestGetFeedsUnpositionedIDsKeepScoreOrder(t *testing.T) {
+	store := &mockStore{policies: []model.Policy{{FeedId: "pin0", Position: 0}, {FeedId: "pin3", Position: 3}}}
+	svc := NewFeed[MockPost](store)
+	ctx := context.WithValue(context.Background(), model.UNPOSITIONED_IDS_KEY, []string{"pin0"})
+
+	feeds, err := svc.GetFeeds(ctx, coldstartTestPosts())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := []string{"hot1", "hot2", "hot3", "pin3", "hot4", "cold2", "cold1", "pin0"}
+	if !slices.Equal(ids(feeds), want) {
+		t.Fatalf("got %v, want %v", ids(feeds), want)
+	}
+}
+
+func TestGetFeedsColdstartKeepPositionsUnpositionedIDs(t *testing.T) {
+	store := &mockStore{policies: []model.Policy{{FeedId: "pin0", Position: 0}, {FeedId: "pin3", Position: 3}}}
+	svc := NewFeed[MockPost](store)
+	ctx := context.WithValue(context.Background(), model.COLD_START_KEY, true)
+	ctx = context.WithValue(ctx, model.COLD_START_KEEP_POSITIONS_KEY, true)
+	ctx = context.WithValue(ctx, model.COLD_START_IDS_KEY, []string{"cold1"})
+	ctx = context.WithValue(ctx, model.UNPOSITIONED_IDS_KEY, []string{"pin0"})
+
+	for n := 0; n < 50; n++ {
+		feeds, err := svc.GetFeeds(ctx, coldstartTestPosts())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if feeds[3].ID != "pin3" {
+			t.Fatalf("pin3 must keep slot 3, got %v", ids(feeds))
+		}
+		if indexOf(feeds, "pin0") <= indexOf(feeds, "hot4") {
+			t.Fatalf("pin0 is unpositioned and must follow its score, got %v", ids(feeds))
+		}
+	}
 }

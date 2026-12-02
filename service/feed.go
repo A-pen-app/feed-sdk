@@ -126,7 +126,7 @@ func (f *Service[T]) insertColdstart(ctx context.Context, feeds model.Feeds[T]) 
 }
 
 // placePositioned puts every feed that has a position in the feed table at that
-// absolute slot. arrange, when set, reorders the unpositioned feeds before the
+// absolute slot, except those listed in UNPOSITIONED_IDS_KEY. arrange, when set, reorders the unpositioned feeds before the
 // positioned ones are placed.
 func (f *Service[T]) placePositioned(ctx context.Context, feeds model.Feeds[T], arrange func(context.Context, model.Feeds[T]) (model.Feeds[T], error)) (model.Feeds[T], error) {
 	positions, err := f.store.GetPolicies(ctx)
@@ -135,8 +135,13 @@ func (f *Service[T]) placePositioned(ctx context.Context, feeds model.Feeds[T], 
 	}
 
 	// create a position map to speed up the discovery of positioned feeds.
+	// Feeds the caller marked as unpositioned keep their scored slot.
+	unpositioned, _ := ctx.Value(model.UNPOSITIONED_IDS_KEY).([]string)
 	positionMap := make(map[string]int)
 	for _, position := range positions {
+		if slices.Contains(unpositioned, position.FeedId) {
+			continue
+		}
 		positionMap[position.FeedId] = position.Position
 	}
 

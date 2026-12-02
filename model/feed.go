@@ -32,6 +32,13 @@ const COLD_START_IDS_KEY contextKey = "coldstart_ids"
 // feeds entirely. A coldstart id that is also positioned is placed by position.
 const COLD_START_KEEP_POSITIONS_KEY contextKey = "coldstart_keep_positions"
 
+// UNPOSITIONED_IDS_KEY optionally carries feed ids ([]string) that GetFeeds must
+// leave in score order even though the feed table gives them a position, e.g. a
+// pinned post the viewer has already seen up to its daily cap: it goes back to
+// the regular ranking instead of being pinned again or dropped. See
+// Policy.OnlyDailyCapped.
+const UNPOSITIONED_IDS_KEY contextKey = "unpositioned_ids"
+
 // Coldstart audiences map a user condition to the coldstart table that serves it.
 // Each audience is backed by its own feed_coldstart* table (see store.GetColdstartByAudience).
 const (
@@ -327,4 +334,46 @@ type Policy struct {
 	FeedType FeedType       `json:"type" db:"feed_type"`
 	Position int            `json:"position" db:"position"`
 	Policies pq.StringArray `json:"policies" db:"policies"`
+}
+
+// OnlyDailyCapped reports whether the viewer has reached a dailycap policy of
+// this feed today and no other policy of it is violated: the feed is hidden from
+// its pinned slot only because of the cap, so the caller may serve it as a
+// regular feed (see UNPOSITIONED_IDS_KEY). A dailycap read that fails counts as
+// not reached, so a feed hidden by a fail-closed lookup stays hidden; the other
+// policies are checked with Violated and opts.
+func (p Policy) OnlyDailyCapped(ctx context.Context, userId string, resolver PolicyResolver, opts ...PolicyOption) bool {
+	capped := false
+	for _, raw := range p.Policies {
+		if name, param, _ := strings.Cut(raw, ":"); name == DailyCap.String() {
+			if dailyCapReached(ctx, userId, p.FeedId, param, resolver) {
+				capped = true
+			}
+			continue
+		}
+		if PolicyType(raw).Violated(ctx, userId, p.FeedId, resolver, opts...) {
+			return false
+		}
+	}
+	return capped
+}
+
+// dailyCapReached reports whether the viewer saw the feed at least the dailycap
+// limit in rawParam today. An invalid limit, a resolver without ExposureResolver
+// and a failed read all report false.
+func dailyCapReached(ctx context.Context, userId, feedId, rawParam string, resolver PolicyResolver) bool {
+	limit, err := strconv.ParseInt(rawParam, 10, 64)
+	if err != nil || limit < DailyCapMin || limit > DailyCapMax {
+		return false
+	}
+	er, ok := resolver.(ExposureResolver)
+	if !ok {
+		return false
+	}
+	seen, err := er.GetViewerTodayExposure(ctx, feedId, userId)
+	if err != nil {
+		logging.Errorw(ctx, "failed reading viewer today exposure for dailycap release", "feed_id", feedId, "err", err)
+		return false
+	}
+	return seen >= limit
 }

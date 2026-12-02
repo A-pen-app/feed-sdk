@@ -142,3 +142,36 @@ func TestUnknownPolicyStillIgnored(t *testing.T) {
 		t.Fatalf("unknown policies must not reach the resolver, got %v", r.calls)
 	}
 }
+
+func TestPolicyOnlyDailyCapped(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name     string
+		policies []string
+		resolver PolicyResolver
+		opts     []PolicyOption
+		want     bool
+	}{
+		{"cap reached, nothing else", []string{"dailycap:2"}, &viewerResolver{today: map[string]int64{"f": 2}}, nil, true},
+		{"cap not reached", []string{"dailycap:2"}, &viewerResolver{today: map[string]int64{"f": 1}}, nil, false},
+		{"cap reached, other policy holds", []string{"exposure:1000", "dailycap:1"},
+			&viewerResolver{mockPolicyResolver: mockPolicyResolver{viewCounts: map[string]int64{"f": 10}}, today: map[string]int64{"f": 1}}, nil, true},
+		{"cap reached, other policy violated", []string{"dailycap:1", "exposure:5"},
+			&viewerResolver{mockPolicyResolver: mockPolicyResolver{viewCounts: map[string]int64{"f": 10}}, today: map[string]int64{"f": 1}}, nil, false},
+		{"cap reached, audience violated", []string{"dailycap:1", "audience:pack-a"},
+			&viewerResolver{today: map[string]int64{"f": 1}}, nil, false},
+		{"no dailycap policy", []string{"exposure:1000"}, &viewerResolver{}, nil, false},
+		{"invalid cap", []string{"dailycap:0"}, &viewerResolver{today: map[string]int64{"f": 5}}, nil, false},
+		{"resolver without ExposureResolver", []string{"dailycap:1"}, &mockPolicyResolver{}, nil, false},
+		{"read fails, fail-closed", []string{"dailycap:1"}, &viewerResolver{todayErr: errors.New("redis down")}, []PolicyOption{WithFailClosed()}, false},
+		{"no policies", nil, &viewerResolver{}, nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := Policy{FeedId: "f", Policies: tt.policies}
+			if got := p.OnlyDailyCapped(ctx, "u", tt.resolver, tt.opts...); got != tt.want {
+				t.Fatalf("OnlyDailyCapped = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
