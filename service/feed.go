@@ -38,6 +38,7 @@ type store interface {
 
 func (f *Service[T]) GetFeeds(ctx context.Context, data []T) (model.Feeds[T], error) {
 	coldstart, _ := ctx.Value(model.COLD_START_KEY).(bool)
+	keepPositions, _ := ctx.Value(model.COLD_START_KEEP_POSITIONS_KEY).(bool)
 	position, _ := ctx.Value(model.POSITION_KEY).(string)
 
 	feeds := model.Feeds[T]{}
@@ -55,92 +56,123 @@ func (f *Service[T]) GetFeeds(ctx context.Context, data []T) (model.Feeds[T], er
 	// sort with scores
 	feeds.Sort()
 
-	var positions []model.Policy
-	var err error
+	if !coldstart {
+		return f.placePositioned(ctx, feeds, nil)
+	}
 
-	if coldstart {
-		logging.Infow(ctx, "coldstart feed retrieval", "position", position)
+	logging.Infow(ctx, "coldstart feed retrieval", "position", position, "keep_positions", keepPositions)
+	if !keepPositions {
+		// Coldstart replaces every positioned feed.
+		return f.insertColdstart(ctx, feeds)
+	}
+	// Coldstart alongside positioned feeds: coldstart feeds go into the first slots
+	// of the unpositioned list, then positioned feeds take their absolute slots in
+	// the final list, so coldstart never pushes a positioned feed down.
+	return f.placePositioned(ctx, feeds, f.insertColdstart)
+}
 
-		// Prefer the caller-supplied coldstart id set (already merged across
-		// audiences and filtered for watched feeds); fall back to the default
-		// feed_coldstart table for callers that don't supply one.
-		var idList []string
-		if ids, ok := ctx.Value(model.COLD_START_IDS_KEY).([]string); ok && len(ids) > 0 {
-			idList = ids
-		} else {
-			positions, err = f.store.GetColdstart(ctx)
-			if err != nil {
-				return nil, err
-			}
-			for _, p := range positions {
-				idList = append(idList, p.FeedId)
-			}
-		}
-
-		// Select at most 5 coldstart feed IDs
-		if len(idList) > 5 {
-			rand.Shuffle(len(idList), func(i, j int) {
-				idList[i], idList[j] = idList[j], idList[i]
-			})
-			idList = idList[:5]
-		}
-
-		// Build set of coldstart feed IDs
-		coldstartIDs := make(map[string]bool)
-		for _, id := range idList {
-			coldstartIDs[id] = true
-		}
-
-		// Remove coldstart feeds from list
-		var coldstartFeeds []model.Feed[T]
-		feeds = slices.DeleteFunc(feeds, func(feed model.Feed[T]) bool {
-			if coldstartIDs[feed.ID] {
-				coldstartFeeds = append(coldstartFeeds, feed)
-				return true
-			}
-			return false
-		})
-
-		// Insert at random positions in first 10
-		randomPositions := rand.Perm(10)[:len(coldstartFeeds)]
-		sort.Ints(randomPositions)
-		for i, pos := range randomPositions {
-			feeds = slices.Insert(feeds, pos, coldstartFeeds[i])
-		}
+// insertColdstart moves at most 5 coldstart feeds to random slots among the first 10.
+func (f *Service[T]) insertColdstart(ctx context.Context, feeds model.Feeds[T]) (model.Feeds[T], error) {
+	// Prefer the caller-supplied coldstart id set (already merged across
+	// audiences and filtered for watched feeds); fall back to the default
+	// feed_coldstart table for callers that don't supply one.
+	var idList []string
+	if ids, ok := ctx.Value(model.COLD_START_IDS_KEY).([]string); ok && len(ids) > 0 {
+		idList = slices.Clone(ids)
 	} else {
-		positions, err = f.store.GetPolicies(ctx)
+		positions, err := f.store.GetColdstart(ctx)
 		if err != nil {
 			return nil, err
 		}
-
-		// create a position map to speed up the discovery of positioned feeds.
-		positionMap := make(map[string]int)
-		for _, position := range positions {
-			positionMap[position.FeedId] = position.Position
-		}
-
-		// create a position->feed map
-		positionedFeedMap := make(map[int]model.Feed[T])
-
-		nonPositionedFeeds := feeds[:0]
-		for i := 0; i < len(feeds); i++ {
-			if v, exists := positionMap[feeds[i].ID]; exists {
-				// if the feed is positioned, put it into map
-				positionedFeedMap[v] = feeds[i]
-			} else {
-				// collect it otherwise
-				nonPositionedFeeds = append(nonPositionedFeeds, feeds[i])
-			}
-		}
-		feeds = nonPositionedFeeds
-
 		for _, p := range positions {
-			if feed, exist := positionedFeedMap[p.Position]; exist {
-				if len(feeds) < p.Position {
-					feeds = append(feeds, feed)
-				} else {
-					feeds = slices.Insert(feeds, p.Position, feed)
-				}
+			idList = append(idList, p.FeedId)
+		}
+	}
+
+	listed := make(map[string]bool, len(feeds))
+	for _, feed := range feeds {
+		listed[feed.ID] = true
+	}
+	idList = slices.DeleteFunc(idList, func(id string) bool { return !listed[id] })
+
+	// Select at most 5 coldstart feed IDs
+	if len(idList) > 5 {
+		rand.Shuffle(len(idList), func(i, j int) {
+			idList[i], idList[j] = idList[j], idList[i]
+		})
+		idList = idList[:5]
+	}
+
+	// Build set of coldstart feed IDs
+	coldstartIDs := make(map[string]bool)
+	for _, id := range idList {
+		coldstartIDs[id] = true
+	}
+
+	// Remove coldstart feeds from list
+	var coldstartFeeds []model.Feed[T]
+	feeds = slices.DeleteFunc(feeds, func(feed model.Feed[T]) bool {
+		if coldstartIDs[feed.ID] {
+			coldstartFeeds = append(coldstartFeeds, feed)
+			return true
+		}
+		return false
+	})
+
+	// Insert at random positions in first 10
+	randomPositions := rand.Perm(10)[:len(coldstartFeeds)]
+	sort.Ints(randomPositions)
+	for i, pos := range randomPositions {
+		if pos > len(feeds) {
+			pos = len(feeds)
+		}
+		feeds = slices.Insert(feeds, pos, coldstartFeeds[i])
+	}
+	return feeds, nil
+}
+
+// placePositioned puts every feed that has a position in the feed table at that
+// absolute slot. arrange, when set, reorders the unpositioned feeds before the
+// positioned ones are placed.
+func (f *Service[T]) placePositioned(ctx context.Context, feeds model.Feeds[T], arrange func(context.Context, model.Feeds[T]) (model.Feeds[T], error)) (model.Feeds[T], error) {
+	positions, err := f.store.GetPolicies(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	// create a position map to speed up the discovery of positioned feeds.
+	positionMap := make(map[string]int)
+	for _, position := range positions {
+		positionMap[position.FeedId] = position.Position
+	}
+
+	// create a position->feed map
+	positionedFeedMap := make(map[int]model.Feed[T])
+
+	nonPositionedFeeds := feeds[:0]
+	for i := 0; i < len(feeds); i++ {
+		if v, exists := positionMap[feeds[i].ID]; exists {
+			// if the feed is positioned, put it into map
+			positionedFeedMap[v] = feeds[i]
+		} else {
+			// collect it otherwise
+			nonPositionedFeeds = append(nonPositionedFeeds, feeds[i])
+		}
+	}
+	feeds = nonPositionedFeeds
+
+	if arrange != nil {
+		if feeds, err = arrange(ctx, feeds); err != nil {
+			return nil, err
+		}
+	}
+
+	for _, p := range positions {
+		if feed, exist := positionedFeedMap[p.Position]; exist {
+			if len(feeds) < p.Position {
+				feeds = append(feeds, feed)
+			} else {
+				feeds = slices.Insert(feeds, p.Position, feed)
 			}
 		}
 	}

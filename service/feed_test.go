@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -1549,4 +1551,179 @@ func TestBuildPolicyViolationMapFailClosedOnNilResolverPanic(t *testing.T) {
 	if got := svc.BuildPolicyViolationMap(ctx, "u", policyMap, nil, model.WithFailClosed()); got["p1"] != "istarget:cardiology" {
 		t.Fatalf("fail-closed should hide the feed after a panic, got %v", got)
 	}
+}
+
+func coldstartTestPosts() []MockPost {
+	return []MockPost{
+		{id: "hot1", feedType: model.TypePost, score: 100},
+		{id: "hot2", feedType: model.TypePost, score: 90},
+		{id: "hot3", feedType: model.TypePost, score: 80},
+		{id: "hot4", feedType: model.TypePost, score: 70},
+		{id: "pin0", feedType: model.TypePost, score: 1},
+		{id: "pin3", feedType: model.TypePost, score: 2},
+		{id: "cold1", feedType: model.TypePost, score: 3},
+		{id: "cold2", feedType: model.TypePost, score: 4},
+	}
+}
+
+func indexOf(feeds model.Feeds[MockPost], id string) int {
+	for i, f := range feeds {
+		if f.ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestGetFeedsColdstartReplacesPositionsByDefault(t *testing.T) {
+	store := &mockStore{policies: []model.Policy{{FeedId: "pin0", Position: 0}, {FeedId: "pin3", Position: 3}}}
+	svc := NewFeed[MockPost](store)
+	ctx := context.WithValue(context.Background(), model.COLD_START_KEY, true)
+	ctx = context.WithValue(ctx, model.COLD_START_IDS_KEY, []string{"cold1", "cold2"})
+
+	for n := 0; n < 50; n++ {
+		feeds, err := svc.GetFeeds(ctx, coldstartTestPosts())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		// Positioned feeds are ignored: every non-coldstart feed keeps its score order.
+		last := -1
+		for _, id := range []string{"hot1", "hot2", "hot3", "hot4", "pin3", "pin0"} {
+			i := indexOf(feeds, id)
+			if i <= last {
+				t.Fatalf("positioned feeds should not be placed in plain coldstart mode, got %v", ids(feeds))
+			}
+			last = i
+		}
+		for _, id := range []string{"cold1", "cold2"} {
+			if i := indexOf(feeds, id); i < 0 || i >= 10 {
+				t.Fatalf("%s should be within the first 10 slots, got %d", id, i)
+			}
+		}
+	}
+}
+
+func TestGetFeedsColdstartKeepPositions(t *testing.T) {
+	store := &mockStore{policies: []model.Policy{{FeedId: "pin0", Position: 0}, {FeedId: "pin3", Position: 3}}}
+	svc := NewFeed[MockPost](store)
+	ctx := context.WithValue(context.Background(), model.COLD_START_KEY, true)
+	ctx = context.WithValue(ctx, model.COLD_START_KEEP_POSITIONS_KEY, true)
+	ctx = context.WithValue(ctx, model.COLD_START_IDS_KEY, []string{"cold1", "cold2"})
+
+	for n := 0; n < 50; n++ {
+		feeds, err := svc.GetFeeds(ctx, coldstartTestPosts())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(feeds) != 8 {
+			t.Fatalf("expected 8 feeds, got %v", ids(feeds))
+		}
+		if feeds[0].ID != "pin0" || feeds[3].ID != "pin3" {
+			t.Fatalf("positioned feeds must keep their absolute slots, got %v", ids(feeds))
+		}
+		for _, id := range []string{"cold1", "cold2"} {
+			if i := indexOf(feeds, id); i < 0 || i >= 10 {
+				t.Fatalf("%s should be within the first 10 slots, got %d", id, i)
+			}
+		}
+		// Unpositioned, non-coldstart feeds keep their score order.
+		last := -1
+		for _, id := range []string{"hot1", "hot2", "hot3", "hot4"} {
+			i := indexOf(feeds, id)
+			if i <= last {
+				t.Fatalf("hot feeds out of score order: %v", ids(feeds))
+			}
+			last = i
+		}
+	}
+}
+
+func TestGetFeedsColdstartKeepPositionsPositionWinsOverColdstart(t *testing.T) {
+	store := &mockStore{policies: []model.Policy{{FeedId: "pin3", Position: 3}}}
+	svc := NewFeed[MockPost](store)
+	ctx := context.WithValue(context.Background(), model.COLD_START_KEY, true)
+	ctx = context.WithValue(ctx, model.COLD_START_KEEP_POSITIONS_KEY, true)
+	ctx = context.WithValue(ctx, model.COLD_START_IDS_KEY, []string{"pin3", "cold1"})
+
+	for n := 0; n < 50; n++ {
+		feeds, err := svc.GetFeeds(ctx, coldstartTestPosts())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if feeds[3].ID != "pin3" {
+			t.Fatalf("a coldstart id that is also positioned must sit at its position, got %v", ids(feeds))
+		}
+		count := 0
+		for _, f := range feeds {
+			if f.ID == "pin3" {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Fatalf("pin3 should appear once, got %d in %v", count, ids(feeds))
+		}
+	}
+}
+
+func TestGetFeedsColdstartKeepPositionsStoreError(t *testing.T) {
+	svc := NewFeed[MockPost](&mockStore{policiesErr: errors.New("db down")})
+	ctx := context.WithValue(context.Background(), model.COLD_START_KEY, true)
+	ctx = context.WithValue(ctx, model.COLD_START_KEEP_POSITIONS_KEY, true)
+	ctx = context.WithValue(ctx, model.COLD_START_IDS_KEY, []string{"cold1"})
+	if _, err := svc.GetFeeds(ctx, coldstartTestPosts()); err == nil {
+		t.Fatal("expected the positions lookup error")
+	}
+}
+
+// A short list used to panic when a random coldstart slot fell past its end.
+func TestGetFeedsColdstartShortList(t *testing.T) {
+	svc := NewFeed[MockPost](&mockStore{})
+	ctx := context.WithValue(context.Background(), model.COLD_START_KEY, true)
+	ctx = context.WithValue(ctx, model.COLD_START_IDS_KEY, []string{"cold1", "cold2"})
+	input := []MockPost{
+		{id: "cold1", feedType: model.TypePost, score: 1},
+		{id: "cold2", feedType: model.TypePost, score: 2},
+	}
+	for n := 0; n < 50; n++ {
+		feeds, err := svc.GetFeeds(ctx, input)
+		if err != nil || len(feeds) != 2 {
+			t.Fatalf("got %v, %v", ids(feeds), err)
+		}
+	}
+}
+
+func TestInsertColdstartQuotaCountsOnlyListedIDs(t *testing.T) {
+	svc := NewFeed[MockPost](&mockStore{})
+	ctx := context.WithValue(context.Background(), model.COLD_START_IDS_KEY, []string{"x1", "x2", "x3", "x4", "x5", "x6", "c1", "c2", "c3", "c4", "c5", "c6"})
+	var feeds model.Feeds[MockPost]
+	for i := 0; i < 14; i++ {
+		feeds = append(feeds, model.Feed[MockPost]{ID: fmt.Sprintf("h%d", i), Type: model.TypePost})
+	}
+	for i := 1; i <= 6; i++ {
+		feeds = append(feeds, model.Feed[MockPost]{ID: fmt.Sprintf("c%d", i), Type: model.TypePost})
+	}
+
+	for n := 0; n < 50; n++ {
+		got, err := svc.insertColdstart(ctx, slices.Clone(feeds))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		moved := 0
+		for i, f := range got {
+			if strings.HasPrefix(f.ID, "c") && i < 10 {
+				moved++
+			}
+		}
+		if moved < 5 {
+			t.Fatalf("expected 5 listed coldstart feeds in the first 10 slots, got %d in %v", moved, ids(got))
+		}
+	}
+}
+
+func ids(feeds model.Feeds[MockPost]) []string {
+	out := make([]string, len(feeds))
+	for i, f := range feeds {
+		out[i] = f.ID
+	}
+	return out
 }
