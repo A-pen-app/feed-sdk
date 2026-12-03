@@ -32,6 +32,13 @@ const COLD_START_IDS_KEY contextKey = "coldstart_ids"
 // feeds entirely. A coldstart id that is also positioned is placed by position.
 const COLD_START_KEEP_POSITIONS_KEY contextKey = "coldstart_keep_positions"
 
+// UNPOSITIONED_IDS_KEY optionally carries feed ids ([]string) that GetFeeds must
+// leave in score order even though the feed table gives them a position, e.g. a
+// pinned post the viewer has already seen up to its daily cap: it goes back to
+// the regular ranking instead of being pinned again or dropped. See
+// Policy.OnlyDailyCapped.
+const UNPOSITIONED_IDS_KEY contextKey = "unpositioned_ids"
+
 // Coldstart audiences map a user condition to the coldstart table that serves it.
 // Each audience is backed by its own feed_coldstart* table (see store.GetColdstartByAudience).
 const (
@@ -285,21 +292,11 @@ func (p PolicyType) Violated(ctx context.Context, userId, feedId string, resolve
 			// matched - no violation, return false to next policy
 		}
 	case DailyCap.String(): // per-viewer, per-day cap: hidden once the viewer saw it this many times today
-		limit, err := strconv.ParseInt(rawParam, 10, 64)
-		if err != nil || limit < DailyCapMin || limit > DailyCapMax {
-			logging.Errorw(ctx, "failed parsing dailycap, the policy will not take effect", "feed_id", feedId, "policy", p, "param", rawParam, "err", err)
-			return false
-		}
-		er, ok := resolver.(ExposureResolver)
-		if !ok {
-			logging.Warn(ctx, "resolver has no ExposureResolver, dailycap will not take effect feed_id=%s policy=%s", feedId, p)
-			return false
-		}
-		seen, err := er.GetViewerTodayExposure(ctx, feedId, userId)
+		reached, err := dailyCapReached(ctx, userId, feedId, p, rawParam, resolver)
 		if err != nil {
 			return resolverFailed(ctx, o, err, feedId, p, "viewer_today_exposure")
 		}
-		if seen >= limit {
+		if reached {
 			return true
 		}
 	case Audience.String(): // hidden from viewers outside every listed audience pack (union)
@@ -327,4 +324,48 @@ type Policy struct {
 	FeedType FeedType       `json:"type" db:"feed_type"`
 	Position int            `json:"position" db:"position"`
 	Policies pq.StringArray `json:"policies" db:"policies"`
+}
+
+// OnlyDailyCapped reports whether the viewer has reached a dailycap policy of
+// this feed today and no other policy of it is violated: the feed is hidden from
+// its pinned slot only because of the cap, so the caller may serve it as a
+// regular feed (see UNPOSITIONED_IDS_KEY). A dailycap read that fails counts as
+// not reached, so a feed hidden by a fail-closed lookup stays hidden; the other
+// policies are checked with Violated and opts.
+func (p Policy) OnlyDailyCapped(ctx context.Context, userId string, resolver PolicyResolver, opts ...PolicyOption) bool {
+	capped := false
+	for _, raw := range p.Policies {
+		policy := PolicyType(raw)
+		parsed := strings.Split(raw, ":")
+		if parsed[0] == DailyCap.String() && len(parsed) > 1 {
+			reached, err := dailyCapReached(ctx, userId, p.FeedId, policy, parsed[1], resolver)
+			if err != nil {
+				logging.Errorw(ctx, "failed reading viewer today exposure for dailycap release", "feed_id", p.FeedId, "err", err)
+			}
+			capped = capped || reached
+			continue
+		}
+		if policy.Violated(ctx, userId, p.FeedId, resolver, opts...) {
+			return false
+		}
+	}
+	return capped
+}
+
+func dailyCapReached(ctx context.Context, userId, feedId string, p PolicyType, rawParam string, resolver PolicyResolver) (bool, error) {
+	limit, err := strconv.ParseInt(rawParam, 10, 64)
+	if err != nil || limit < DailyCapMin || limit > DailyCapMax {
+		logging.Errorw(ctx, "failed parsing dailycap, the policy will not take effect", "feed_id", feedId, "policy", p, "param", rawParam, "err", err)
+		return false, nil
+	}
+	er, ok := resolver.(ExposureResolver)
+	if !ok {
+		logging.Warn(ctx, "resolver has no ExposureResolver, dailycap will not take effect feed_id=%s policy=%s", feedId, p)
+		return false, nil
+	}
+	seen, err := er.GetViewerTodayExposure(ctx, feedId, userId)
+	if err != nil {
+		return false, err
+	}
+	return seen >= limit, nil
 }
