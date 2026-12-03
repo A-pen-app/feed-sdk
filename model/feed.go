@@ -292,21 +292,11 @@ func (p PolicyType) Violated(ctx context.Context, userId, feedId string, resolve
 			// matched - no violation, return false to next policy
 		}
 	case DailyCap.String(): // per-viewer, per-day cap: hidden once the viewer saw it this many times today
-		limit, err := strconv.ParseInt(rawParam, 10, 64)
-		if err != nil || limit < DailyCapMin || limit > DailyCapMax {
-			logging.Errorw(ctx, "failed parsing dailycap, the policy will not take effect", "feed_id", feedId, "policy", p, "param", rawParam, "err", err)
-			return false
-		}
-		er, ok := resolver.(ExposureResolver)
-		if !ok {
-			logging.Warn(ctx, "resolver has no ExposureResolver, dailycap will not take effect feed_id=%s policy=%s", feedId, p)
-			return false
-		}
-		seen, err := er.GetViewerTodayExposure(ctx, feedId, userId)
+		reached, err := dailyCapReached(ctx, userId, feedId, p, rawParam, resolver)
 		if err != nil {
 			return resolverFailed(ctx, o, err, feedId, p, "viewer_today_exposure")
 		}
-		if seen >= limit {
+		if reached {
 			return true
 		}
 	case Audience.String(): // hidden from viewers outside every listed audience pack (union)
@@ -345,35 +335,37 @@ type Policy struct {
 func (p Policy) OnlyDailyCapped(ctx context.Context, userId string, resolver PolicyResolver, opts ...PolicyOption) bool {
 	capped := false
 	for _, raw := range p.Policies {
-		if name, param, _ := strings.Cut(raw, ":"); name == DailyCap.String() {
-			if dailyCapReached(ctx, userId, p.FeedId, param, resolver) {
-				capped = true
+		policy := PolicyType(raw)
+		parsed := strings.Split(raw, ":")
+		if parsed[0] == DailyCap.String() && len(parsed) > 1 {
+			reached, err := dailyCapReached(ctx, userId, p.FeedId, policy, parsed[1], resolver)
+			if err != nil {
+				logging.Errorw(ctx, "failed reading viewer today exposure for dailycap release", "feed_id", p.FeedId, "err", err)
 			}
+			capped = capped || reached
 			continue
 		}
-		if PolicyType(raw).Violated(ctx, userId, p.FeedId, resolver, opts...) {
+		if policy.Violated(ctx, userId, p.FeedId, resolver, opts...) {
 			return false
 		}
 	}
 	return capped
 }
 
-// dailyCapReached reports whether the viewer saw the feed at least the dailycap
-// limit in rawParam today. An invalid limit, a resolver without ExposureResolver
-// and a failed read all report false.
-func dailyCapReached(ctx context.Context, userId, feedId, rawParam string, resolver PolicyResolver) bool {
+func dailyCapReached(ctx context.Context, userId, feedId string, p PolicyType, rawParam string, resolver PolicyResolver) (bool, error) {
 	limit, err := strconv.ParseInt(rawParam, 10, 64)
 	if err != nil || limit < DailyCapMin || limit > DailyCapMax {
-		return false
+		logging.Errorw(ctx, "failed parsing dailycap, the policy will not take effect", "feed_id", feedId, "policy", p, "param", rawParam, "err", err)
+		return false, nil
 	}
 	er, ok := resolver.(ExposureResolver)
 	if !ok {
-		return false
+		logging.Warn(ctx, "resolver has no ExposureResolver, dailycap will not take effect feed_id=%s policy=%s", feedId, p)
+		return false, nil
 	}
 	seen, err := er.GetViewerTodayExposure(ctx, feedId, userId)
 	if err != nil {
-		logging.Errorw(ctx, "failed reading viewer today exposure for dailycap release", "feed_id", feedId, "err", err)
-		return false
+		return false, err
 	}
-	return seen >= limit
+	return seen >= limit, nil
 }

@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -165,12 +166,18 @@ func TestPolicyOnlyDailyCapped(t *testing.T) {
 		{"resolver without ExposureResolver", []string{"dailycap:1"}, &mockPolicyResolver{}, nil, false},
 		{"read fails, fail-closed", []string{"dailycap:1"}, &viewerResolver{todayErr: errors.New("redis down")}, []PolicyOption{WithFailClosed()}, false},
 		{"no policies", nil, &viewerResolver{}, nil, false},
+		{"cap with extra suffix parsed like Violated", []string{"dailycap:2:x"}, &viewerResolver{today: map[string]int64{"f": 2}}, nil, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			p := Policy{FeedId: "f", Policies: tt.policies}
 			if got := p.OnlyDailyCapped(ctx, "u", tt.resolver, tt.opts...); got != tt.want {
 				t.Fatalf("OnlyDailyCapped = %v, want %v", got, tt.want)
+			}
+			if len(tt.policies) == 1 && strings.HasPrefix(tt.policies[0], "dailycap:") {
+				if violated := PolicyType(tt.policies[0]).Violated(ctx, "u", "f", tt.resolver, tt.opts...); tt.want && !violated {
+					t.Fatalf("OnlyDailyCapped reports the cap reached but Violated does not")
+				}
 			}
 		})
 	}
