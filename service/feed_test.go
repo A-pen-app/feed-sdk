@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -1687,6 +1688,34 @@ func TestGetFeedsColdstartShortList(t *testing.T) {
 		feeds, err := svc.GetFeeds(ctx, input)
 		if err != nil || len(feeds) != 2 {
 			t.Fatalf("got %v, %v", ids(feeds), err)
+		}
+	}
+}
+
+func TestInsertColdstartQuotaCountsOnlyListedIDs(t *testing.T) {
+	svc := NewFeed[MockPost](&mockStore{})
+	ctx := context.WithValue(context.Background(), model.COLD_START_IDS_KEY, []string{"x1", "x2", "x3", "x4", "x5", "x6", "c1", "c2", "c3", "c4", "c5", "c6"})
+	var feeds model.Feeds[MockPost]
+	for i := 0; i < 14; i++ {
+		feeds = append(feeds, model.Feed[MockPost]{ID: fmt.Sprintf("h%d", i), Type: model.TypePost})
+	}
+	for i := 1; i <= 6; i++ {
+		feeds = append(feeds, model.Feed[MockPost]{ID: fmt.Sprintf("c%d", i), Type: model.TypePost})
+	}
+
+	for n := 0; n < 50; n++ {
+		got, err := svc.insertColdstart(ctx, slices.Clone(feeds))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		moved := 0
+		for i, f := range got {
+			if strings.HasPrefix(f.ID, "c") && i < 10 {
+				moved++
+			}
+		}
+		if moved < 5 {
+			t.Fatalf("expected 5 listed coldstart feeds in the first 10 slots, got %d in %v", moved, ids(got))
 		}
 	}
 }
