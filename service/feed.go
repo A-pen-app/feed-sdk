@@ -89,6 +89,12 @@ func (f *Service[T]) insertColdstart(ctx context.Context, feeds model.Feeds[T]) 
 		}
 	}
 
+	listed := make(map[string]bool, len(feeds))
+	for _, feed := range feeds {
+		listed[feed.ID] = true
+	}
+	idList = slices.DeleteFunc(idList, func(id string) bool { return !listed[id] })
+
 	// Select at most 5 coldstart feed IDs
 	if len(idList) > 5 {
 		rand.Shuffle(len(idList), func(i, j int) {
