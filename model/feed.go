@@ -62,7 +62,7 @@ func greater[T Scorable](a, b T) bool {
 type Feed[T Scorable] struct {
 	ID   string   `json:"id" db:"-"`
 	Type FeedType `json:"type" db:"-"`
-	Data T        `json:"data" db:"-"`
+	Data T        `json:"data" db:"-" extensions:"x-nullable"`
 }
 
 type Scorable interface {
