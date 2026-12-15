@@ -218,7 +218,7 @@ CREATE TABLE IF NOT EXISTS feed_changelog (
     new_position integer,
     old_policies text[],
     new_policies text[],
-    changed_at timestamp with time zone NOT NULL DEFAULT NOW()
+    changed_at timestamp NOT NULL DEFAULT (now() AT TIME ZONE 'UTC')
 );
 ```
 
