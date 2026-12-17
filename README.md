@@ -86,6 +86,33 @@ positions, err := feedService.GetPolicies(ctx, 10)
 err := feedService.DeleteFeed(ctx, "post123")
 ```
 
+### Context Keys
+
+`GetFeeds` reads these optional keys from `ctx`. A value of the wrong type is treated as absent. Slots are 0-based indexes into the returned slice, the same as `feed.position`.
+
+| Key | Type | Purpose |
+|-----|------|---------|
+| `model.COLD_START_KEY` | `bool` | Coldstart mode: up to 5 coldstart feeds are moved to random slots among the first 10. Without `COLD_START_KEEP_POSITIONS_KEY` the feed table positions and `POSITION_OVERRIDES_KEY` are ignored and every other feed keeps its score order. |
+| `model.COLD_START_IDS_KEY` | `[]string` | Coldstart feed ids chosen by the caller; falls back to the `feed_coldstart` table when absent or empty. |
+| `model.COLD_START_KEEP_POSITIONS_KEY` | `bool` | With `COLD_START_KEY`, coldstart feeds are mixed into the unpositioned feeds first, then positioned and overridden feeds take their slots, so coldstart never pushes them. A coldstart id that is positioned or overridden is placed by its slot. |
+| `model.UNPOSITIONED_IDS_KEY` | `[]string` | Feed ids that keep their score order although the feed table gives them a position (e.g. a pinned post past its daily cap). Applies only to feed table positions, not to `POSITION_OVERRIDES_KEY`. |
+| `model.POSITION_OVERRIDES_KEY` | `map[string]int` | Feed id → slot for this call only. See below. |
+
+`POSITION_OVERRIDES_KEY` rules:
+
+- An override wins over the feed's own feed table position and over `UNPOSITIONED_IDS_KEY`; the feed appears once, at the override slot.
+- Entries with a negative slot, or whose id is not in the list, are ignored; the other entries still apply. Without any valid entry the result is the same as not passing the key.
+- Feeds that target the same slot are placed in order: lower slot first, then overrides before feed table positions, then score order. Each one goes to `max(its slot, previous feed's slot + 1)`, so a feed pushed off a slot moves to the next one and may push the next positioned feed further down. All feeds are kept.
+- A slot past the end of the list appends the feed at the end.
+- Ignored when `COLD_START_KEY` is true without `COLD_START_KEEP_POSITIONS_KEY`.
+
+Example: a rotation slot is a feed table row at position 2 whose `feed_id` is its own uuid (`feed_type = post_rotation`), so it never matches a post. The caller picks the post for that slot and passes the row's position:
+
+```go
+ctx = context.WithValue(ctx, model.POSITION_OVERRIDES_KEY, map[string]int{"post123": 2})
+feeds, err := feedService.GetFeeds(ctx, posts) // feeds[2].ID == "post123"
+```
+
 ### Feed Relations
 
 ```go
