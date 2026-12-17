@@ -132,8 +132,9 @@ func (f *Service[T]) insertColdstart(ctx context.Context, feeds model.Feeds[T]) 
 }
 
 // placePositioned puts every feed that has a position in the feed table at that
-// absolute slot, except those listed in UNPOSITIONED_IDS_KEY. arrange, when set, reorders the unpositioned feeds before the
-// positioned ones are placed.
+// absolute slot, except those listed in UNPOSITIONED_IDS_KEY. Feeds in
+// POSITION_OVERRIDES_KEY take their override slot instead. arrange, when set,
+// reorders the unpositioned feeds before the positioned ones are placed.
 func (f *Service[T]) placePositioned(ctx context.Context, feeds model.Feeds[T], arrange func(context.Context, model.Feeds[T]) (model.Feeds[T], error)) (model.Feeds[T], error) {
 	positions, err := f.store.GetPolicies(ctx)
 	if err != nil {
@@ -143,12 +144,20 @@ func (f *Service[T]) placePositioned(ctx context.Context, feeds model.Feeds[T], 
 	// create a position map to speed up the discovery of positioned feeds.
 	// Feeds the caller marked as unpositioned keep their scored slot.
 	unpositioned, _ := ctx.Value(model.UNPOSITIONED_IDS_KEY).([]string)
+	overrides := validOverrides(ctx, feeds)
 	positionMap := make(map[string]int)
 	for _, position := range positions {
 		if slices.Contains(unpositioned, position.FeedId) {
 			continue
 		}
+		if _, overridden := overrides[position.FeedId]; overridden {
+			continue
+		}
 		positionMap[position.FeedId] = position.Position
+	}
+
+	if len(overrides) > 0 {
+		return placeWithOverrides(ctx, feeds, positionMap, overrides, arrange)
 	}
 
 	// create a position->feed map
@@ -183,6 +192,70 @@ func (f *Service[T]) placePositioned(ctx context.Context, feeds model.Feeds[T], 
 	}
 
 	return feeds, nil
+}
+
+func validOverrides[T model.Scorable](ctx context.Context, feeds model.Feeds[T]) map[string]int {
+	raw, _ := ctx.Value(model.POSITION_OVERRIDES_KEY).(map[string]int)
+	if len(raw) == 0 {
+		return nil
+	}
+	valid := make(map[string]int, len(raw))
+	for _, feed := range feeds {
+		if pos, ok := raw[feed.ID]; ok && pos >= 0 {
+			valid[feed.ID] = pos
+		}
+	}
+	return valid
+}
+
+type placement[T model.Scorable] struct {
+	feed     model.Feed[T]
+	position int
+	override bool
+	rank     int
+}
+
+func placeWithOverrides[T model.Scorable](ctx context.Context, feeds model.Feeds[T], positionMap, overrides map[string]int, arrange func(context.Context, model.Feeds[T]) (model.Feeds[T], error)) (model.Feeds[T], error) {
+	var placements []placement[T]
+	rest := make(model.Feeds[T], 0, len(feeds))
+	for i, feed := range feeds {
+		if pos, ok := overrides[feed.ID]; ok {
+			placements = append(placements, placement[T]{feed: feed, position: pos, override: true, rank: i})
+		} else if pos, ok := positionMap[feed.ID]; ok {
+			placements = append(placements, placement[T]{feed: feed, position: pos, rank: i})
+		} else {
+			rest = append(rest, feed)
+		}
+	}
+
+	if arrange != nil {
+		var err error
+		if rest, err = arrange(ctx, rest); err != nil {
+			return nil, err
+		}
+	}
+
+	sort.Slice(placements, func(i, j int) bool {
+		a, b := placements[i], placements[j]
+		if a.position != b.position {
+			return a.position < b.position
+		}
+		if a.override != b.override {
+			return a.override
+		}
+		return a.rank < b.rank
+	})
+
+	last := -1
+	for _, p := range placements {
+		at := max(p.position, last+1)
+		if at > len(rest) {
+			at = len(rest)
+		}
+		rest = slices.Insert(rest, at, p.feed)
+		last = at
+	}
+	return rest, nil
 }
 
 func (f *Service[T]) GetPolicies(ctx context.Context, maxPositions int) ([]model.Policy, error) {

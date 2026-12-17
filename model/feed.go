@@ -39,6 +39,14 @@ const COLD_START_KEEP_POSITIONS_KEY contextKey = "coldstart_keep_positions"
 // Policy.OnlyDailyCapped.
 const UNPOSITIONED_IDS_KEY contextKey = "unpositioned_ids"
 
+// POSITION_OVERRIDES_KEY optionally carries map[string]int (feed id -> 0-based
+// slot, same as feed.position) for a single GetFeeds call. An override wins over
+// the feed table position and UNPOSITIONED_IDS_KEY; negative slots and ids not in
+// the list are ignored. Feeds sharing a slot are placed in order (override first,
+// then score) and each later one moves to the next slot. Ignored in coldstart
+// without COLD_START_KEEP_POSITIONS_KEY.
+const POSITION_OVERRIDES_KEY contextKey = "position_overrides"
+
 // Coldstart audiences map a user condition to the coldstart table that serves it.
 // Each audience is backed by its own feed_coldstart* table (see store.GetColdstartByAudience).
 const (
