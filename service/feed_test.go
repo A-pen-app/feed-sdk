@@ -55,9 +55,11 @@ type mockStore struct {
 	addErr        error
 	removeErr     error
 	getRelatedErr error
+	policiesCalls int
 }
 
 func (m *mockStore) GetPolicies(ctx context.Context) ([]model.Policy, error) {
+	m.policiesCalls++
 	if m.policiesErr != nil {
 		return nil, m.policiesErr
 	}
@@ -1761,6 +1763,239 @@ func TestGetFeedsColdstartKeepPositionsUnpositionedIDs(t *testing.T) {
 		}
 		if indexOf(feeds, "pin0") <= indexOf(feeds, "hot4") {
 			t.Fatalf("pin0 is unpositioned and must follow its score, got %v", ids(feeds))
+		}
+	}
+}
+
+func overrideCtx(overrides map[string]int) context.Context {
+	return context.WithValue(context.Background(), model.POSITION_OVERRIDES_KEY, overrides)
+}
+
+func mustGetFeeds(t *testing.T, svc *Service[MockPost], ctx context.Context, posts []MockPost) []string {
+	t.Helper()
+	feeds, err := svc.GetFeeds(ctx, posts)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return ids(feeds)
+}
+
+func pinStore(policies ...model.Policy) *mockStore {
+	return &mockStore{policies: policies}
+}
+
+func assertUnique(t *testing.T, got []string) {
+	t.Helper()
+	seen := make(map[string]bool, len(got))
+	for _, id := range got {
+		if seen[id] {
+			t.Fatalf("%s appears more than once in %v", id, got)
+		}
+		seen[id] = true
+	}
+}
+
+func TestGetFeedsNoOverrideRegression(t *testing.T) {
+	svc := NewFeed[MockPost](pinStore(model.Policy{FeedId: "pin0", Position: 0}, model.Policy{FeedId: "pin3", Position: 3}))
+	want := []string{"pin0", "hot1", "hot2", "pin3", "hot3", "hot4", "cold2", "cold1"}
+	if got := mustGetFeeds(t, svc, context.Background(), coldstartTestPosts()); !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	mistyped := context.WithValue(context.Background(), model.POSITION_OVERRIDES_KEY, map[string]string{"hot4": "2"})
+	if got := mustGetFeeds(t, svc, mistyped, coldstartTestPosts()); !slices.Equal(got, want) {
+		t.Fatalf("a mistyped override must be ignored, got %v", got)
+	}
+	if got := mustGetFeeds(t, svc, overrideCtx(map[string]int{}), coldstartTestPosts()); !slices.Equal(got, want) {
+		t.Fatalf("an empty override must be ignored, got %v", got)
+	}
+}
+
+func TestGetFeedsOverrideRotationSlot(t *testing.T) {
+	svc := NewFeed[MockPost](pinStore(model.Policy{FeedId: "rot-uuid", FeedType: "post_rotation", Position: 2}))
+	got := mustGetFeeds(t, svc, overrideCtx(map[string]int{"hot4": 2}), coldstartTestPosts())
+	want := []string{"hot1", "hot2", "hot4", "hot3", "cold2", "cold1", "pin3", "pin0"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestGetFeedsOverrideMissingID(t *testing.T) {
+	svc := NewFeed[MockPost](pinStore(model.Policy{FeedId: "pin0", Position: 0}, model.Policy{FeedId: "pin3", Position: 3}))
+	base := mustGetFeeds(t, svc, context.Background(), coldstartTestPosts())
+	if got := mustGetFeeds(t, svc, overrideCtx(map[string]int{"missing": 2}), coldstartTestPosts()); !slices.Equal(got, base) {
+		t.Fatalf("got %v, want %v", got, base)
+	}
+}
+
+func TestGetFeedsOverrideWinsOverFeedTablePosition(t *testing.T) {
+	svc := NewFeed[MockPost](pinStore(model.Policy{FeedId: "pin3", Position: 3}))
+	got := mustGetFeeds(t, svc, overrideCtx(map[string]int{"pin3": 1}), coldstartTestPosts())
+	want := []string{"hot1", "pin3", "hot2", "hot3", "hot4", "cold2", "cold1", "pin0"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestGetFeedsOverrideTakesSlotFromPinned(t *testing.T) {
+	svc := NewFeed[MockPost](pinStore(model.Policy{FeedId: "pin0", Position: 0}))
+	got := mustGetFeeds(t, svc, overrideCtx(map[string]int{"hot4": 0}), coldstartTestPosts())
+	want := []string{"hot4", "pin0", "hot1", "hot2", "hot3", "cold2", "cold1", "pin3"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestGetFeedsOverrideShiftsChainedPins(t *testing.T) {
+	svc := NewFeed[MockPost](pinStore(model.Policy{FeedId: "pin2", Position: 2}, model.Policy{FeedId: "pin3", Position: 3}))
+	posts := append(coldstartTestPosts(), MockPost{id: "pin2", feedType: model.TypePost, score: 0.5})
+	got := mustGetFeeds(t, svc, overrideCtx(map[string]int{"hot4": 2}), posts)
+	want := []string{"hot1", "hot2", "hot4", "pin2", "pin3", "hot3", "cold2", "cold1", "pin0"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestGetFeedsOverrideWithUnpositionedPin(t *testing.T) {
+	svc := NewFeed[MockPost](pinStore(model.Policy{FeedId: "pin0", Position: 0}, model.Policy{FeedId: "pin3", Position: 3}))
+	ctx := context.WithValue(overrideCtx(map[string]int{"hot4": 2}), model.UNPOSITIONED_IDS_KEY, []string{"pin0"})
+	got := mustGetFeeds(t, svc, ctx, coldstartTestPosts())
+	want := []string{"hot1", "hot2", "hot4", "pin3", "hot3", "cold2", "cold1", "pin0"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestGetFeedsOverrideWinsOverUnpositioned(t *testing.T) {
+	svc := NewFeed[MockPost](pinStore(model.Policy{FeedId: "hot4", Position: 5}))
+	ctx := context.WithValue(overrideCtx(map[string]int{"hot4": 2}), model.UNPOSITIONED_IDS_KEY, []string{"hot4"})
+	got := mustGetFeeds(t, svc, ctx, coldstartTestPosts())
+	want := []string{"hot1", "hot2", "hot4", "hot3", "cold2", "cold1", "pin3", "pin0"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestGetFeedsOverrideColdstartKeepPositions(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		overrides map[string]int
+		at2       string
+	}{
+		{"hot4 override", map[string]int{"hot4": 2}, "hot4"},
+		{"coldstart id override", map[string]int{"cold1": 2}, "cold1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := NewFeed[MockPost](pinStore(model.Policy{FeedId: "pin3", Position: 3}))
+			ctx := context.WithValue(overrideCtx(tc.overrides), model.COLD_START_KEY, true)
+			ctx = context.WithValue(ctx, model.COLD_START_KEEP_POSITIONS_KEY, true)
+			ctx = context.WithValue(ctx, model.COLD_START_IDS_KEY, []string{"cold1"})
+			for n := 0; n < 50; n++ {
+				got := mustGetFeeds(t, svc, ctx, coldstartTestPosts())
+				if len(got) != 8 || got[2] != tc.at2 || got[3] != "pin3" {
+					t.Fatalf("unexpected order %v", got)
+				}
+				assertUnique(t, got)
+			}
+		})
+	}
+}
+
+func TestGetFeedsOverrideIgnoredInPlainColdstart(t *testing.T) {
+	svc := NewFeed[MockPost](&mockStore{})
+	ctx := context.WithValue(context.Background(), model.COLD_START_KEY, true)
+	base := mustGetFeeds(t, svc, ctx, coldstartTestPosts())
+	got := mustGetFeeds(t, svc, context.WithValue(ctx, model.POSITION_OVERRIDES_KEY, map[string]int{"hot4": 2}), coldstartTestPosts())
+	if !slices.Equal(got, base) {
+		t.Fatalf("got %v, want %v", got, base)
+	}
+	if got[2] == "hot4" {
+		t.Fatalf("override must be ignored in plain coldstart, got %v", got)
+	}
+}
+
+func TestGetFeedsOverrideSameSlotKeepsScoreOrder(t *testing.T) {
+	svc := NewFeed[MockPost](&mockStore{})
+	want := []string{"hot3", "hot1", "hot2", "hot4", "cold2", "cold1", "pin3", "pin0"}
+	for n := 0; n < 50; n++ {
+		got := mustGetFeeds(t, svc, overrideCtx(map[string]int{"hot1": 1, "hot2": 1}), coldstartTestPosts())
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+}
+
+func TestGetFeedsOverrideNegativeIgnored(t *testing.T) {
+	svc := NewFeed[MockPost](&mockStore{})
+	posts := append(coldstartTestPosts(), MockPost{id: "hot5", feedType: model.TypePost, score: 60})
+	got := mustGetFeeds(t, svc, overrideCtx(map[string]int{"hot4": -1, "hot5": 2}), posts)
+	want := []string{"hot1", "hot2", "hot5", "hot3", "hot4", "cold2", "cold1", "pin3", "pin0"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	base := mustGetFeeds(t, svc, context.Background(), posts)
+	if only := mustGetFeeds(t, svc, overrideCtx(map[string]int{"hot4": -1}), posts); !slices.Equal(only, base) {
+		t.Fatalf("got %v, want %v", only, base)
+	}
+}
+
+func TestGetFeedsOverridePastEnd(t *testing.T) {
+	svc := NewFeed[MockPost](pinStore(model.Policy{FeedId: "pin0", Position: 0}))
+	got := mustGetFeeds(t, svc, overrideCtx(map[string]int{"hot4": 99}), coldstartTestPosts())
+	if len(got) != 8 || got[len(got)-1] != "hot4" || got[0] != "pin0" {
+		t.Fatalf("hot4 should be last, got %v", got)
+	}
+}
+
+func TestGetFeedsOverrideStoreError(t *testing.T) {
+	want := errors.New("db down")
+	svc := NewFeed[MockPost](&mockStore{policiesErr: want})
+	if _, err := svc.GetFeeds(overrideCtx(map[string]int{"hot4": 2}), coldstartTestPosts()); !errors.Is(err, want) {
+		t.Fatalf("expected %v, got %v", want, err)
+	}
+}
+
+func TestPlacePositionedOverrideArrangeError(t *testing.T) {
+	want := errors.New("coldstart down")
+	svc := NewFeed[MockPost](&mockStore{})
+	feeds := model.Feeds[MockPost]{{ID: "hot4"}, {ID: "hot1"}}
+	_, err := svc.placePositioned(overrideCtx(map[string]int{"hot4": 0}), feeds, func(context.Context, model.Feeds[MockPost]) (model.Feeds[MockPost], error) {
+		return nil, want
+	})
+	if !errors.Is(err, want) {
+		t.Fatalf("expected %v, got %v", want, err)
+	}
+}
+
+func TestGetFeedsOverrideQueriesPoliciesOnce(t *testing.T) {
+	store := pinStore(model.Policy{FeedId: "pin0", Position: 0}, model.Policy{FeedId: "pin3", Position: 3})
+	svc := NewFeed[MockPost](store)
+	mustGetFeeds(t, svc, overrideCtx(map[string]int{"hot1": 1, "hot2": 1, "hot4": 2, "pin3": 0}), coldstartTestPosts())
+	if store.policiesCalls != 1 {
+		t.Fatalf("expected 1 GetPolicies call, got %d", store.policiesCalls)
+	}
+}
+
+func TestGetFeedsOverrideLargeInput(t *testing.T) {
+	const total, overridden = 20000, 2000
+	posts := make([]MockPost, total)
+	policies := make([]model.Policy, 0, overridden)
+	overrides := make(map[string]int, overridden)
+	for i := range posts {
+		id := fmt.Sprintf("p%05d", i)
+		posts[i] = MockPost{id: id, feedType: model.TypePost, score: float64(total - i)}
+		if i%10 == 0 {
+			overrides[id] = 0
+			policies = append(policies, model.Policy{FeedId: id, Position: total - i})
+		}
+	}
+	svc := NewFeed[MockPost](pinStore(policies...))
+	got := mustGetFeeds(t, svc, overrideCtx(overrides), posts)
+	if len(got) != total {
+		t.Fatalf("expected %d feeds, got %d", total, len(got))
+	}
+	for i := 0; i < overridden; i++ {
+		if want := fmt.Sprintf("p%05d", i*10); got[i] != want {
+			t.Fatalf("slot %d: got %s, want %s", i, got[i], want)
 		}
 	}
 }
